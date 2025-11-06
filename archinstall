@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# optiplex-reinstall-gnome.sh
+# Reinstall Arch (GNOME baseline per archinstall profile) on /dev/nvme0n1
+# Keep existing /home on /dev/sda1 intact.
+
+NVME="/dev/nvme0n1"
+HOME_PART="/dev/sda1"
+EFI_SIZE_MIB=512
+BTRFS_LABEL="ArchRoot"
+HOSTNAME="mike-pc"
+USERNAME="mike"
+
+BTRFS_ROOT_OPTS="subvol=@,compress=zstd:1,ssd,noatime,space_cache=v2"
+BTRFS_SNAPS_OPTS="subvol=@snapshots,compress=zstd:1,ssd,noatime,space_cache=v2"
+ZRAM_CONF_PATH="/etc/systemd/zram-generator.conf"
+
+# --- Safety check ---
+if [[ $EUID -ne 0 ]]; then
+  echo "Run as root (sudo)."
+  exit 1
+fi
+
+lsblk -o NAME,SIZE,FSTYPE,TYPE,MOUNTPOINT
+echo
+echo "⚠️ This will ERASE ${NVME} but KEEP ${HOME_PART}."
+read -rp "Type 'WIPE ROOT ONLY' to continue: " CONFIRM
+[[ "$CONFIRM" == "WIPE ROOT ONLY" ]] || { echo "Cancelled."; exit 1; }
+
+timedatectl set-ntp true
+
+# --- Partition /dev/nvme0n1 ---
+sgdisk --zap-all "${NVME}"
+sleep 1
+sgdisk -n1:0:+${EFI_SIZE_MIB}MiB -t1:ef00 -c1:"EFI" "${NVME}"
+sgdisk -n2:0:0 -t2:8300 -c2:"Linux root" "${NVME}"
+partprobe "${NVME}"
+sleep 1
+
+EFI_PART="${NVME}p1"
+ROOT_PART="${NVME}p2"
+
+mkfs.fat -F32 -n EFI "${EFI_PART}"
+mkfs.btrfs -f -L "${BTRFS_LABEL}" "${ROOT_PART}"
+
+# --- Subvolumes ---
+mount "${ROOT_PART}" /mnt
+btrfs subvolume create /mnt/@
+btrfs subvolume create /mnt/@snapshots
+umount /mnt
+
+mount -o ${BTRFS_ROOT_OPTS} "${ROOT_PART}" /mnt
+mkdir -p /mnt/{boot,home,.snapshots}
+mount "${EFI_PART}" /mnt/boot
+mount "${HOME_PART}" /mnt/home   # mount only, do NOT format
+mount -o ${BTRFS_SNAPS_OPTS} "${ROOT_PART}" /mnt/.snapshots
+
+# --- Base + GNOME per Archinstall ---
+pacstrap -K /mnt base linux linux-firmware btrfs-progs \
+  networkmanager sudo vim \
+  gnome gdm gnome-tweaks gnome-console gnome-terminal \
+  pipewire pipewire-alsa pipewire-pulse wireplumber \
+  xdg-user-dirs xdg-utils gvfs gvfs-mtp gvfs-smb gvfs-nfs \
+  firefox kitty zsh picard variety \
+  intel-media-driver libva-utils ffmpeg mpv gst-libav \
+  snapper snap-pac grub grub-btrfs efibootmgr dosfstools \
+  tlp powertop zram-generator fstrim reflector cpupower \
+  neofetch btop htop nvme-cli
+
+# --- Fstab ---
+genfstab -U /mnt | sed '/tmpfs/d' >> /mnt/etc/fstab
+
+# --- Configure in chroot ---
+arch-chroot /mnt /bin/bash <<'EOF'
+set -euo pipefail
+
+HOSTNAME="mike-pc"
+USERNAME="mike"
+ZRAM_CONF_PATH="/etc/systemd/zram-generator.conf"
+
+ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+hwclock --systohc
+echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
+locale-gen
+echo "LANG=en_US.UTF-8" > /etc/locale.conf
+
+echo "${HOSTNAME}" > /etc/hostname
+cat > /etc/hosts <<H
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   ${HOSTNAME}.localdomain ${HOSTNAME}
+H
+
+# Pacman optimization
+sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 5/' /etc/pacman.conf
+reflector --latest 10 --sort rate --save /etc/pacman.d/mirrorlist || true
+
+# Initramfs
+mkinitcpio -P
+
+# Bootloader (systemd-boot primary)
+bootctl install --path=/boot
+UUID=$(blkid -s UUID -o value /dev/nvme0n1p2)
+cat > /boot/loader/loader.conf <<L
+default  arch
+timeout  3
+editor   no
+L
+cat > /boot/loader/entries/arch.conf <<E
+title   Arch Linux
+linux   /vmlinuz-linux
+initrd  /initramfs-linux.img
+options root=UUID=${UUID} rootflags=subvol=@ rw loglevel=3 quiet
+E
+
+# GRUB fallback (for grub-btrfs)
+grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB
+grub-mkconfig -o /boot/grub/grub.cfg
+
+# Services like archinstall GNOME profile
+systemctl enable NetworkManager gdm pipewire pipewire-pulse wireplumber
+systemctl enable fstrim.timer tlp cpupower.service
+systemctl enable --now grub-btrfs.path || true
+
+# Snapper config
+snapper -c root create-config / || true
+sed -i 's/^TIMELINE_CREATE = .*/TIMELINE_CREATE = "yes"/' /etc/snapper/configs/root || true
+systemctl enable --now snapper-timeline.timer snapper-cleanup.timer || true
+
+# Power tuning
+cpupower frequency-set -g schedutil || true
+
+# Powertop auto-tune
+cat > /etc/systemd/system/powertop-autotune.service <<'PT'
+[Unit]
+Description=Powertop autotune (one-shot)
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/powertop --auto-tune
+[Install]
+WantedBy=multi-user.target
+PT
+systemctl daemon-reload
+systemctl enable --now powertop-autotune.service || true
+
+# ZRAM setup
+cat > "${ZRAM_CONF_PATH}" <<Z
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+Z
+
+# Add user + passwords
+echo ">>> Set root password:"
+passwd root
+echo ">>> Create user ${USERNAME}:"
+useradd -m -G wheel -s /bin/bash "${USERNAME}"
+passwd "${USERNAME}"
+sed -i 's/^# %wheel ALL=(ALL) ALL/%wheel ALL=(ALL) ALL/' /etc/sudoers
+
+# XDG setup (same as archinstall gnome)
+sudo -u "${USERNAME}" xdg-user-dirs-update || true
+
+# Post-install cleanup
+mkinitcpio -P
+EOF
+
+sync
+umount -R /mnt
+
+echo
+echo "=============================================================="
+echo "✅ Arch + GNOME (archinstall baseline) installed!"
+echo "   - Root on ${NVME} (Btrfs, Snapper, rollback-ready)"
+echo "   - /home preserved on ${HOME_PART}"
+echo "   - GNOME environment identical to archinstall's default"
+echo "   - Power tuning: TLP, powertop, cpupower, zram, fstrim"
+echo "   - Intel VA-API, Firefox, Kitty, Zsh, Picard, Variety included"
+echo
+echo "Next steps:"
+echo " 1. reboot"
+echo " 2. log in as 'mike'"
+echo " 3. run 'sudo pacman -Syu'"
+echo " 4. verify mounts: findmnt -t btrfs"
+echo " 5. test Snapper: sudo snapper -c root list"
+echo "=============================================================="
